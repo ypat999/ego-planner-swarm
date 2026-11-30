@@ -157,8 +157,15 @@ void GridMap::initMap(rclcpp::Node::SharedPtr node)
   if (mp_.multilevel_)
   {
     int ratio = (int)lround(coarse_res / mp_.fine_resolution_);
-    /* coarse 格必须是 fine 格的整数倍（整粗格提交要能整除到子格），最少 2 倍否则 coarse 无意义 */
-    if (ratio < 2)
+    /* 允许 coarse == fine（ratio=1）：全图按 fine 分辨率滚动提交；
+       否则 coarse 格必须是 fine 格的整数倍，最少 2 倍 */
+    if (ratio == 1 && fabs(coarse_res - mp_.fine_resolution_) <= 1e-4 * mp_.fine_resolution_)
+    {
+      RCLCPP_WARN(node_->get_logger(),
+                  "[grid_map] coarse_resolution 与 fine 相同 (%.3f m)，coarse 全图层内存将明显增大",
+                  mp_.fine_resolution_);
+    }
+    else if (ratio < 2)
     {
       RCLCPP_WARN(node_->get_logger(),
                   "[grid_map] coarse_resolution %.3f 不足 fine %.3f 的 2 倍，强制为 %.3f",
