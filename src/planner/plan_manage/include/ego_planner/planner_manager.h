@@ -52,7 +52,9 @@ namespace ego_planner
     double getSwarmClearance(void) { return bspline_optimizer_->getSwarmClearance(); }
 
     bool checkCollision(int drone_id);
-    
+
+    // 用一条轨迹刷新 local_data_（近目标单点悬停轨迹也走这里）
+    void updateTrajInfo(const UniformBspline &position_traj, const rclcpp::Time time_now);
 
     PlanParameters pp_;
     LocalTrajData local_data_;
@@ -77,8 +79,6 @@ namespace ego_planner
     // 狭窄通道自动减速参数（见 initPlanModules 读取）
     double narrow_clearance_threshold_{1.0};  // 单侧拥挤阈值(米)：左右或上下同时低于此值才减速
     double narrow_vel_ratio_{0.4};            // 最窄处的速度比例下限（0.4 = 降到默认速度的 40%）
-
-    void updateTrajInfo(const UniformBspline &position_traj, const rclcpp::Time time_now);
 
     void reparamBspline(UniformBspline &bspline, vector<Eigen::Vector3d> &start_end_derivative, double ratio, Eigen::MatrixXd &ctrl_pts, double &dt,
                         double &time_inc);

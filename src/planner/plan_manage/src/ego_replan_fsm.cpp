@@ -1761,8 +1761,33 @@ namespace ego_planner
     // 7.5m 视野边界只是阶段终点，应保持巡航，避免压出折返尾巴
     const bool flag_final_target = (local_target_pt_ - end_pt_).norm() < 1e-3;
 
-    bool plan_and_refine_success =
-        planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj, flag_final_target);
+    // 已在最终目标 5cm 容差内：不再走规划，直接发一条单点轨迹收敛到目标点。
+    // 否则 reboundReplan 的近距离早退会让"就在点上"的目标必然失败，最终误报不可达。
+    constexpr double kGoalReachTol = 0.05;
+    const bool within_goal_tol = flag_final_target && (start_pt_ - end_pt_).norm() < kGoalReachTol;
+
+    bool plan_and_refine_success = false;
+    if (within_goal_tol)
+    {
+      local_target_pt_ = end_pt_;
+      local_target_vel_.setZero();
+
+      Eigen::MatrixXd hold_pts(3, 4);
+      hold_pts.colwise() = end_pt_;
+      constexpr double kHoldInterval = 0.1;
+      UniformBspline hold_traj(hold_pts, 3, kHoldInterval);
+      planner_manager_->updateTrajInfo(hold_traj, rclcpp::Clock().now());
+
+      RCLCPP_INFO(node_->get_logger(),
+                  "已在目标容差 %.2fm 内(当前偏差 %.3fm)，跳过规划直接发布单点轨迹",
+                  kGoalReachTol, (start_pt_ - end_pt_).norm());
+      plan_and_refine_success = true;
+    }
+    else
+    {
+      plan_and_refine_success =
+          planner_manager_->reboundReplan(start_pt_, start_vel_, start_acc_, local_target_pt_, local_target_vel_, (have_new_target_ || flag_use_poly_init), flag_randomPolyTraj, flag_final_target);
+    }
     have_new_target_ = false;
 
     // cout << "refine_success=" << plan_and_refine_success << endl;
