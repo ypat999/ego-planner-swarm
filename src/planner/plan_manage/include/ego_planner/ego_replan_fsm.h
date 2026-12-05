@@ -12,6 +12,7 @@
 #include "sensor_msgs/msg/imu.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/empty.hpp"
+#include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_msgs/msg/float32.hpp"
 #include <vector>
@@ -71,6 +72,20 @@ namespace ego_planner
     double same_goal_skip_threshold_;
     double same_point_replan_time_threshold_;
 
+    // 实际位置相对执行轨迹的误差观测/恢复。默认只记录，门限需按风场日志标定。
+    bool tracking_replan_enable_{false};
+    double tracking_lateral_threshold_{0.0};
+    double tracking_error_hold_time_{0.5};
+    double tracking_replan_cooldown_{2.0};
+    double tracking_grace_time_{1.0};
+    double tracking_odom_stale_time_{0.5};
+    bool tracking_actual_hazard_enable_{false};
+    double tracking_actual_rollout_time_{0.3};
+    double tracking_terminal_exclusion_radius_{2.0};
+    double tracking_szd_fresh_time_{1.0};
+    bool szd_active_{false};
+    std::chrono::steady_clock::time_point last_szd_rx_{};
+
     /* planning data */
     bool have_trigger_, have_target_, have_odom_, have_new_target_, have_recv_pre_agent_;
     bool goal_switch_in_progress_; // 标记目标点切换是否正在进行
@@ -102,6 +117,16 @@ namespace ego_planner
     bool flag_escape_emergency_;
     bool last_goal_obstacle_pub_ = false; // /mission_event 去重：目标进膨胀区只发一次
 
+    // 跟踪误差状态全部只在单线程 executor 中访问（心跳线程不碰）。
+    std::chrono::steady_clock::time_point last_odom_rx_{};
+    std::chrono::steady_clock::time_point tracking_traj_first_seen_{};
+    std::chrono::steady_clock::time_point tracking_above_since_{};
+    std::chrono::steady_clock::time_point tracking_last_replan_{};
+    std::chrono::steady_clock::time_point tracking_last_log_{};
+    int tracking_observed_traj_id_{-1};
+    bool tracking_above_active_{false};
+    bool force_actual_replan_{false};
+
     /* 脱困窗口：机体陷在膨胀区时，以触发位置为心、固定边长立方体内临时只认原始障碍，
        给规划器留出空间；超时换下一轮，连续多轮仍出不来则不再开窗，交给原有降级链。 */
     double escape_window_size_{1.0};     // 立方体边长（m）
@@ -125,6 +150,7 @@ namespace ego_planner
     rclcpp::Subscription<traj_utils::msg::Bspline>::SharedPtr broadcast_bspline_sub_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr trigger_sub_;
     rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr stop_planning_sub_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr szd_active_sub_;
     // 实时调速：请求话题 /goal_vel_max 与其确认话题 /goal_vel_max_ack（均 std_msgs/Float32）
     rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr goal_vel_sub_;
 
@@ -143,6 +169,9 @@ namespace ego_planner
     bool callEmergencyStop(Eigen::Vector3d stop_pos);                          // front-end and back-end method
     bool planFromGlobalTraj(const int trial_times = 1);
     bool planFromCurrentTraj(const int trial_times = 1);
+    bool planFromActualState(); // 大偏差恢复：强制多项式初始化，真正使用 odom 实际状态
+    void monitorTrackingError();
+    bool checkActualPositionHazard();
 
     /* return value: std::pair< Times of the same state be continuously called, current continuously called state > */
     void changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call);

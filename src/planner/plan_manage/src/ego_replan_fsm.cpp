@@ -1,4 +1,5 @@
 #include <ego_planner/ego_replan_fsm.h>
+#include <ego_planner/tracking_error.hpp>
 #include <tf2_ros/transform_listener.h>
 #include <tf2_ros/buffer.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
@@ -62,6 +63,16 @@ namespace ego_planner
     node_->declare_parameter("fsm/escape_max_rounds", 3);
     node_->declare_parameter("fsm/same_goal_skip_threshold", 1.0);
     node_->declare_parameter("fsm/same_point_replan_time_threshold", 10.0);
+    node_->declare_parameter("fsm/tracking_error_replan_enable", false);
+    node_->declare_parameter("fsm/tracking_lateral_replan_threshold", 0.0);
+    node_->declare_parameter("fsm/tracking_error_hold_time", 0.5);
+    node_->declare_parameter("fsm/tracking_replan_cooldown", 2.0);
+    node_->declare_parameter("fsm/tracking_grace_time", 1.0);
+    node_->declare_parameter("fsm/tracking_odom_stale_time", 0.5);
+    node_->declare_parameter("fsm/tracking_actual_hazard_enable", false);
+    node_->declare_parameter("fsm/tracking_actual_rollout_time", 0.3);
+    node_->declare_parameter("fsm/tracking_terminal_exclusion_radius", 2.0);
+    node_->declare_parameter("fsm/tracking_szd_fresh_time", 1.0);
     node_->declare_parameter("fsm/realworld_experiment", false);
     node_->declare_parameter("fsm/fail_safe", true);
     node_->declare_parameter("fsm/frame_id", "world");
@@ -80,6 +91,16 @@ namespace ego_planner
                 escape_window_size_, escape_window_timeout_, escape_max_rounds_);
     node_->get_parameter("fsm/same_goal_skip_threshold", same_goal_skip_threshold_);
     node_->get_parameter("fsm/same_point_replan_time_threshold", same_point_replan_time_threshold_);
+    node_->get_parameter("fsm/tracking_error_replan_enable", tracking_replan_enable_);
+    node_->get_parameter("fsm/tracking_lateral_replan_threshold", tracking_lateral_threshold_);
+    node_->get_parameter("fsm/tracking_error_hold_time", tracking_error_hold_time_);
+    node_->get_parameter("fsm/tracking_replan_cooldown", tracking_replan_cooldown_);
+    node_->get_parameter("fsm/tracking_grace_time", tracking_grace_time_);
+    node_->get_parameter("fsm/tracking_odom_stale_time", tracking_odom_stale_time_);
+    node_->get_parameter("fsm/tracking_actual_hazard_enable", tracking_actual_hazard_enable_);
+    node_->get_parameter("fsm/tracking_actual_rollout_time", tracking_actual_rollout_time_);
+    node_->get_parameter("fsm/tracking_terminal_exclusion_radius", tracking_terminal_exclusion_radius_);
+    node_->get_parameter("fsm/tracking_szd_fresh_time", tracking_szd_fresh_time_);
     node_->get_parameter("fsm/realworld_experiment", flag_realworld_experiment_);
     node_->get_parameter("fsm/fail_safe", enable_fail_safe_);
     node_->get_parameter("fsm/frame_id", target_frame_);
@@ -180,6 +201,19 @@ namespace ego_planner
         [this](const std::shared_ptr<const std_msgs::msg::Empty> &msg)
         {
           this->stopPlanningCallback(msg);
+        });
+
+    std::string ros_ns;
+    node_->declare_parameter("ros_ns", std::string());
+    node_->get_parameter("ros_ns", ros_ns);
+    const std::string szd_topic = std::string("/rkdrone") + (ros_ns.empty() ? "/" : ros_ns) +
+                                  "safe_zone_descent_active";
+    szd_active_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
+        szd_topic, 10,
+        [this](const std::shared_ptr<const std_msgs::msg::Bool> &msg)
+        {
+          szd_active_ = msg->data;
+          last_szd_rx_ = std::chrono::steady_clock::now();
         });
 
     // 实时调速接口：/goal_vel_max 请求，/goal_vel_max_ack 回确认（QoS: reliable + keep_last(1) + volatile）
@@ -822,8 +856,8 @@ namespace ego_planner
   {
     static rclcpp::Time last_odom_time;
     static int odom_count = 0;
-    static double total_position_error = 0.0;
-    static double total_velocity_error = 0.0;
+    static double accumulated_frame_position_change = 0.0;
+    static double accumulated_frame_velocity_change = 0.0;
     
     // 检查odom数据的完整性和有效性
     // 检查odom数据的完整性和有效性
@@ -936,14 +970,15 @@ namespace ego_planner
 
     have_odom_ = true;
     odom_count++;
-    
+    last_odom_rx_ = std::chrono::steady_clock::now();
+
     // 计算数据变化统计
     if (have_odom_ && odom_count > 1)
     {
       double pos_change = (odom_pos_ - prev_pos).norm();
       double vel_change = (odom_vel_ - prev_vel).norm();
-      total_position_error += pos_change;
-      total_velocity_error += vel_change;
+      accumulated_frame_position_change += pos_change;
+      accumulated_frame_velocity_change += vel_change;
     }
     
     static bool first_odom_received = false;
@@ -958,11 +993,11 @@ namespace ego_planner
     // 定期输出数据质量统计
     if (odom_count % 10000 == 0 && odom_count > 1)
     {
-      double avg_pos_error = total_position_error / (odom_count - 1);
-      double avg_vel_error = total_velocity_error / (odom_count - 1);
+      double avg_pos_change = accumulated_frame_position_change / (odom_count - 1);
+      double avg_vel_change = accumulated_frame_velocity_change / (odom_count - 1);
       
       RCLCPP_INFO(node_->get_logger(), "odom数据质量统计: 接收%d帧, 平均位置变化%.4fm, 平均速度变化%.4fm/s", 
-                  odom_count, avg_pos_error, avg_vel_error);
+                  odom_count, avg_pos_change, avg_vel_change);
     }
   }
 
@@ -1055,6 +1090,8 @@ namespace ego_planner
   void EGOReplanFSM::stopPlanningCallback(const std::shared_ptr<const std_msgs::msg::Empty> &msg)
   {
     (void)msg;
+    force_actual_replan_ = false;
+    tracking_above_active_ = false;
     RCLCPP_WARN(node_->get_logger(), "Received /stop_planning, returning to WAIT_TARGET state");
     have_target_ = false;
     have_trigger_ = false;
@@ -1364,9 +1401,12 @@ namespace ego_planner
 
     case REPLAN_TRAJ:
     {
-      if (planFromCurrentTraj(1))
+      const bool actual_replan = force_actual_replan_;
+      const bool replan_ok = actual_replan ? planFromActualState() : planFromCurrentTraj(1);
+      force_actual_replan_ = false;
+      if (replan_ok)
       {
-        changeFSMExecState(EXEC_TRAJ, "FSM");
+        changeFSMExecState(EXEC_TRAJ, actual_replan ? "TRACK_ERROR" : "FSM");
         publishSwarmTrajs(false);
       }
       else
@@ -1479,6 +1519,11 @@ namespace ego_planner
     }
     }
 
+    if (exec_state_ == EXEC_TRAJ)
+    {
+      monitorTrackingError();
+    }
+
     data_disp_.header.stamp = rclcpp::Clock().now();
     data_disp_pub_->publish(data_disp_);
 
@@ -1516,6 +1561,197 @@ namespace ego_planner
       }
     }
     return false;
+  }
+
+  bool EGOReplanFSM::planFromActualState()
+  {
+    // 与 planFromCurrentTraj 的关键区别：这里显式使用 odom 实际状态，并且调用
+    // callReboundReplan(true, false)。flag_polyInit=true 才会让 reboundReplan
+    // 走多项式初值分支并消费 start_pt_/start_vel_，而不是继续从旧轨迹采样。
+    const double t_cur = std::max(0.0, std::min(
+        planner_manager_->local_data_.duration_,
+        (rclcpp::Clock().now() - planner_manager_->local_data_.start_time_).seconds()));
+
+    start_pt_ = odom_pos_;
+    start_vel_ = odom_vel_;
+    start_acc_ = planner_manager_->local_data_.acceleration_traj_.evaluateDeBoorT(t_cur);
+    if (!start_acc_.allFinite())
+    {
+      start_acc_.setZero();
+    }
+
+    RCLCPP_WARN(node_->get_logger(),
+                "[track_error] replan from actual state: odom=(%.2f,%.2f,%.2f) "
+                "vel=(%.2f,%.2f,%.2f) t_cur=%.2f",
+                odom_pos_(0), odom_pos_(1), odom_pos_(2),
+                odom_vel_(0), odom_vel_(1), odom_vel_(2), t_cur);
+    return callReboundReplan(true, false);
+  }
+
+  void EGOReplanFSM::monitorTrackingError()
+  {
+    if (!have_odom_ || !have_target_ || exec_state_ != EXEC_TRAJ ||
+        (end_pt_ - odom_pos_).norm() < tracking_terminal_exclusion_radius_)
+    {
+      // 末段由终端制导接管，不用旧轨迹横向误差触发重规划。
+      return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (szd_active_ && last_szd_rx_.time_since_epoch().count() != 0 &&
+        std::chrono::duration<double>(now - last_szd_rx_).count() <= tracking_szd_fresh_time_)
+    {
+      // SZD 可能在距目标 2m 外、但仍在目标上方较高处启动，必须整段排除。
+      return;
+    }
+    if (last_odom_rx_.time_since_epoch().count() == 0 ||
+        std::chrono::duration<double>(now - last_odom_rx_).count() > tracking_odom_stale_time_)
+    {
+      return;
+    }
+
+    auto * info = &planner_manager_->local_data_;
+    if (info->duration_ <= 0.0 || info->traj_id_ < 0)
+    {
+      return;
+    }
+
+    if (tracking_observed_traj_id_ != info->traj_id_)
+    {
+      tracking_observed_traj_id_ = info->traj_id_;
+      tracking_traj_first_seen_ = now;
+      tracking_above_active_ = false;
+      force_actual_replan_ = false;
+    }
+
+    const double t_cur = (rclcpp::Clock().now() - info->start_time_).seconds();
+    if (t_cur < 0.0 || t_cur >= info->duration_)
+    {
+      return;
+    }
+
+    const Eigen::Vector3d ref_pos = info->position_traj_.evaluateDeBoorT(t_cur);
+    const Eigen::Vector3d ref_vel = info->velocity_traj_.evaluateDeBoorT(t_cur);
+    const Eigen::Vector3d error = odom_pos_ - ref_pos;
+
+    Eigen::Vector3d tangent = ref_vel;
+    tangent(2) = 0.0;
+    if (tangent.norm() < 0.05)
+    {
+      const double t2 = std::min(info->duration_, t_cur + 0.2);
+      tangent = info->position_traj_.evaluateDeBoorT(t2) - ref_pos;
+      tangent(2) = 0.0;
+    }
+
+    const auto error_parts = decomposeTrackingError(error, tangent);
+    const double longitudinal = error_parts.longitudinal;
+    const double lateral = error_parts.lateral;
+    const double vel_error = (odom_vel_ - ref_vel).norm();
+    const double since_traj = std::chrono::duration<double>(now - tracking_traj_first_seen_).count();
+
+    if (now - tracking_last_log_ >= std::chrono::seconds(1))
+    {
+      tracking_last_log_ = now;
+      RCLCPP_INFO(node_->get_logger(),
+                  "[track_error] id=%d t=%.2f lateral=%.3f longitudinal=%.3f vel_err=%.3f "
+                  "odom=(%.2f,%.2f,%.2f) ref=(%.2f,%.2f,%.2f) mode=%s",
+                  info->traj_id_, t_cur, lateral, longitudinal, vel_error,
+                  odom_pos_(0), odom_pos_(1), odom_pos_(2),
+                  ref_pos(0), ref_pos(1), ref_pos(2),
+                  tracking_replan_enable_ ? "replan" : "observe");
+    }
+
+    if (!tracking_replan_enable_ || tracking_lateral_threshold_ <= 0.0 ||
+        since_traj < tracking_grace_time_)
+    {
+      return;
+    }
+
+    if (lateral <= tracking_lateral_threshold_)
+    {
+      tracking_above_active_ = false;
+      return;
+    }
+
+    if (!tracking_above_active_)
+    {
+      tracking_above_active_ = true;
+      tracking_above_since_ = now;
+    }
+
+    const double above_s = std::chrono::duration<double>(now - tracking_above_since_).count();
+    const double since_last = tracking_last_replan_.time_since_epoch().count() == 0 ?
+                              1e9 : std::chrono::duration<double>(now - tracking_last_replan_).count();
+    if (above_s >= tracking_error_hold_time_ && since_last >= tracking_replan_cooldown_)
+    {
+      tracking_last_replan_ = now;
+      tracking_above_active_ = false;
+      force_actual_replan_ = true;
+      RCLCPP_WARN(node_->get_logger(),
+                  "[track_error] lateral %.3f > %.3f for %.2fs, replan from actual state",
+                  lateral, tracking_lateral_threshold_, above_s);
+      changeFSMExecState(REPLAN_TRAJ, "TRACK_LATERAL");
+    }
+  }
+
+  bool EGOReplanFSM::checkActualPositionHazard()
+  {
+    if (!have_odom_ || exec_state_ != EXEC_TRAJ || !have_target_)
+    {
+      return false;
+    }
+
+    auto * info = &planner_manager_->local_data_;
+    const double t_cur = (rclcpp::Clock().now() - info->start_time_).seconds();
+    if (t_cur < 0.0 || t_cur >= info->duration_ - 0.1 ||
+        (end_pt_ - odom_pos_).norm() < tracking_terminal_exclusion_radius_)
+    {
+      return false;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (szd_active_ && last_szd_rx_.time_since_epoch().count() != 0 &&
+        std::chrono::duration<double>(now - last_szd_rx_).count() <= tracking_szd_fresh_time_)
+    {
+      return false;
+    }
+    if (last_odom_rx_.time_since_epoch().count() == 0 ||
+        std::chrono::duration<double>(now - last_odom_rx_).count() > tracking_odom_stale_time_)
+    {
+      return false;
+    }
+
+    const Eigen::Vector3d rollout = odom_pos_ + odom_vel_ * std::max(0.0, tracking_actual_rollout_time_);
+    const int current_occ = planner_manager_->grid_map_->getInflateOccupancyNoEscape(odom_pos_);
+    const int rollout_occ = planner_manager_->grid_map_->getInflateOccupancyNoEscape(rollout);
+    const bool hazard = current_occ == 1 || rollout_occ == 1;
+    if (!hazard)
+    {
+      return false;
+    }
+
+    static auto last_hazard_log = std::chrono::steady_clock::time_point{};
+    if (now - last_hazard_log >= std::chrono::seconds(1))
+    {
+      last_hazard_log = now;
+      RCLCPP_WARN(node_->get_logger(),
+                  "[track_hazard] actual %s occupied (cur=%d rollout=%d), odom=(%.2f,%.2f,%.2f) "
+                  "rollout=(%.2f,%.2f,%.2f), action=%s",
+                  current_occ == 1 ? "is" : "not", current_occ, rollout_occ,
+                  odom_pos_(0), odom_pos_(1), odom_pos_(2),
+                  rollout(0), rollout(1), rollout(2),
+                  tracking_actual_hazard_enable_ ? "replan_actual" : "observe");
+    }
+
+    if (!tracking_actual_hazard_enable_)
+    {
+      return false;
+    }
+
+    force_actual_replan_ = true;
+    tracking_last_replan_ = now;
+    changeFSMExecState(REPLAN_TRAJ, current_occ == 1 ? "ACTUAL_IN_INFLATION" : "ACTUAL_ROLLOUT_OCC");
+    return true;
   }
 
   bool EGOReplanFSM::planFromCurrentTraj(const int trial_times /*=1*/)
@@ -1615,6 +1851,13 @@ namespace ego_planner
       return;
     }
     last_goal_obstacle_pub_ = false;
+
+    // 旧轨迹本身无碰撞，不代表被风吹偏后的实际机体安全。
+    // 命中危险且已请求重规划时立即结束本次检查，避免随后又走普通轨迹初值路径。
+    if (checkActualPositionHazard())
+    {
+      return;
+    }
 
     double t_2_3 = info->duration_ * 2 / 3;
     for (double t = t_cur; t < info->duration_; t += time_step)
@@ -1758,7 +2001,7 @@ namespace ego_planner
     getLocalTarget();
 
     // 只有局部目标就是最终目标时，才在优化器里启用“末段减速到 0”；
-    // 7.5m 视野边界只是阶段终点，应保持巡航，避免压出折返尾巴
+    // planning_horizon（当前 launch 为 10m）的视野边界只是阶段终点，应保持巡航，避免压出折返尾巴
     const bool flag_final_target = (local_target_pt_ - end_pt_).norm() < 1e-3;
 
     // 已在最终目标 5cm 容差内：不再走规划，直接发一条单点轨迹收敛到目标点。

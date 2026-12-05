@@ -852,7 +852,8 @@ void cmdCallback()
   {
     if (have_odom_)
     {
-      // 放弃规划或无轨迹时，持续发送当前位置使无人机悬停
+      // 放弃规划或无轨迹时，持续发送当前位置使无人机悬停。
+      // 注意：这里保持原有的“当前 odom 即设定点”语义，不引入 PX4 NED 锁存。
       pos_cmd.header.stamp = time_now;
       pos_cmd.header.frame_id = "world";
       pos_cmd.trajectory_flag = quadrotor_msgs::msg::PositionCommand::TRAJECTORY_STATUS_READY;
@@ -925,7 +926,7 @@ void cmdCallback()
     last_t_cur = t_cur;
   }
 
-  Eigen::Vector3d pos_flu(Eigen::Vector3d::Zero()), vel(Eigen::Vector3d::Zero()), acc(Eigen::Vector3d::Zero()), pos_f;
+  Eigen::Vector3d pos_flu(Eigen::Vector3d::Zero()), vel(Eigen::Vector3d::Zero()), acc(Eigen::Vector3d::Zero());
   std::pair<double, double> yaw_yawdot(0, 0);
 
   static rclcpp::Time time_last = clock.now();
@@ -935,12 +936,8 @@ void cmdCallback()
     vel = traj_[1].evaluateDeBoorT(t_cur);
     acc = traj_[2].evaluateDeBoorT(t_cur);
 
-    /*** calculate yaw ***/
+    /*** calculate yaw: time_forward_ 只用于 yaw 前视，不参与位置输出 ***/
     yaw_yawdot = calculate_yaw(t_cur, pos_flu, time_now, time_last);
-    /*** calculate yaw ***/
-
-    double tf = min(traj_duration_, t_cur + time_forward_);
-    pos_f = traj_[0].evaluateDeBoorT(tf);
   }
   else if (t_cur >= traj_duration_)
   {
@@ -962,7 +959,6 @@ void cmdCallback()
     }
     vel.setZero();
     acc.setZero();
-    pos_f = pos_flu;
 
     // yaw 通过 calculate_yaw 限速过渡
     yaw_yawdot = calculate_yaw(t_cur, pos_flu, time_now, time_last);
