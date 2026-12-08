@@ -25,6 +25,7 @@
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "traj_utils/msg/data_disp.hpp"
 #include "ego_planner/planner_manager.h"
+#include "ego_planner/replan_failure_guard.hpp"
 #include "traj_utils/planning_visualization.h"
 
 using std::vector;
@@ -100,7 +101,7 @@ namespace ego_planner
     void heartbeatLoop();
     // 本轮连续规划失败的墙上时钟起点（逃逸时间帽用：单次状态调用可能烧多次 A* 超时，
     // 仅按次数判定会让尾窗拖到 5~6s，加 3s 时间帽封顶）
-    std::chrono::steady_clock::time_point fail_streak_start_{};
+    ReplanFailureGuard replan_failure_guard_{4, 3.0};
     std::string target_frame_; // 目标坐标系frame_id
 
     Eigen::Vector3d odom_pos_, odom_vel_, odom_acc_; // odometry state

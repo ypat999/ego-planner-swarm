@@ -1290,7 +1290,12 @@ namespace ego_planner
     if (new_state == exec_state_)
       continously_called_times_++;
     else
+    {
       continously_called_times_ = 1;
+      // 进入新状态表示上一轮连续失败已经结束。不能把旧目标/旧状态的时间锚
+      // 带给下一轮，否则新目标首次失败就可能因 elapsed>=3s 被立即放弃。
+      replan_failure_guard_.reset();
+    }
 
     static string state_str[8] = {"INIT", "WAIT_TARGET", "GEN_NEW_TRAJ", "REPLAN_TRAJ", "EXEC_TRAJ", "EMERGENCY_STOP", "SEQUENTIAL_START"};
     int pre_s = int(exec_state_);
@@ -1450,11 +1455,8 @@ namespace ego_planner
         // 另加 3s 墙上时钟时间帽：单次状态调用内部可能烧多次片段 A* 超时（次数×0.5s），
         // 仅按次数判定尾窗会拖到 5~6s，时间帽保证失败尾窗封顶约 3~4.5s。
         int fail_cnt = timesOfConsecutiveStateCalls().first;
-        auto fail_now = std::chrono::steady_clock::now();
-        if (fail_cnt == 2)
-          fail_streak_start_ = fail_now; // 本轮首次失败，记录起点
-        if (fail_cnt >= 4 ||
-            std::chrono::duration_cast<std::chrono::milliseconds>(fail_now - fail_streak_start_).count() >= 3000)
+        if (replan_failure_guard_.note_failure(
+              fail_cnt, std::chrono::steady_clock::now()))
         {
           RCLCPP_WARN(node_->get_logger(),
                       "GEN_NEW_TRAJ 连续规划失败，判定目标(%.2f,%.2f,%.2f)不可达，急停悬停并回到等待目标",
@@ -1489,11 +1491,8 @@ namespace ego_planner
         // 连续 3 次失败后放弃当前轨迹，急停悬停并回到 WAIT_TARGET 等待新目标。
         // 同样加 3s 墙上时钟时间帽，避免单次调用内多次片段 A* 超时把尾窗拖长。
         int replan_fail_cnt = timesOfConsecutiveStateCalls().first;
-        auto replan_fail_now = std::chrono::steady_clock::now();
-        if (replan_fail_cnt == 2)
-          fail_streak_start_ = replan_fail_now; // 本轮首次失败，记录起点
-        if (replan_fail_cnt >= 4 ||
-            std::chrono::duration_cast<std::chrono::milliseconds>(replan_fail_now - fail_streak_start_).count() >= 3000)
+        if (replan_failure_guard_.note_failure(
+              replan_fail_cnt, std::chrono::steady_clock::now()))
         {
           RCLCPP_WARN(node_->get_logger(),
                       "REPLAN_TRAJ 连续重规划失败，放弃当前轨迹，急停悬停并回到等待目标");
