@@ -238,6 +238,78 @@ namespace ego_planner
           result.successful = true;
           for (const auto &p : params)
           {
+            // 这些参数用于在线标定。只改 ROS 参数服务器而不回写成员变量时，
+            // ros2 param set 会返回成功但控制/观测仍使用启动值，容易误判试验结果。
+            const std::pair<const char *, double *> double_params[] = {
+              {"fsm/thresh_replan_time", &replan_thresh_},
+              {"fsm/thresh_no_replan_meter", &no_replan_thresh_},
+              {"fsm/tracking_lateral_replan_threshold", &tracking_lateral_threshold_},
+              {"fsm/tracking_error_hold_time", &tracking_error_hold_time_},
+              {"fsm/tracking_replan_cooldown", &tracking_replan_cooldown_},
+              {"fsm/tracking_grace_time", &tracking_grace_time_},
+              {"fsm/tracking_odom_stale_time", &tracking_odom_stale_time_},
+              {"fsm/tracking_actual_rollout_time", &tracking_actual_rollout_time_},
+              {"fsm/tracking_terminal_exclusion_radius", &tracking_terminal_exclusion_radius_},
+              {"fsm/tracking_szd_fresh_time", &tracking_szd_fresh_time_},
+            };
+            bool handled = false;
+            for (const auto &entry : double_params)
+            {
+              if (p.get_name() != entry.first)
+              {
+                continue;
+              }
+              if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE)
+              {
+                result.successful = false;
+                result.reason = std::string(entry.first) + " 必须是 double";
+                return result;
+              }
+              const double value = p.as_double();
+              if (!std::isfinite(value) || value < 0.0)
+              {
+                result.successful = false;
+                result.reason = std::string(entry.first) + " 必须是有限非负值";
+                return result;
+              }
+              *entry.second = value;
+              handled = true;
+              RCLCPP_WARN(node_->get_logger(), "[param] %s -> %.3f（在线生效）",
+                          entry.first, value);
+              break;
+            }
+            if (handled)
+            {
+              continue;
+            }
+
+            const std::pair<const char *, bool *> bool_params[] = {
+              {"fsm/tracking_error_replan_enable", &tracking_replan_enable_},
+              {"fsm/tracking_actual_hazard_enable", &tracking_actual_hazard_enable_},
+            };
+            for (const auto &entry : bool_params)
+            {
+              if (p.get_name() != entry.first)
+              {
+                continue;
+              }
+              if (p.get_type() != rclcpp::ParameterType::PARAMETER_BOOL)
+              {
+                result.successful = false;
+                result.reason = std::string(entry.first) + " 必须是 bool";
+                return result;
+              }
+              *entry.second = p.as_bool();
+              handled = true;
+              RCLCPP_WARN(node_->get_logger(), "[param] %s -> %s（在线生效）",
+                          entry.first, *entry.second ? "true" : "false");
+              break;
+            }
+            if (handled)
+            {
+              continue;
+            }
+
             if (p.get_name() == "manager/max_vel" && planner_manager_)
             {
               double adopted = planner_manager_->setMaxVel(p.as_double());
