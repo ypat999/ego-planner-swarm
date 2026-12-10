@@ -448,34 +448,24 @@ namespace ego_planner
       RCLCPP_INFO(node_->get_logger(), "  深度数据: %s", has_depth ? "已接收" : "等待中");
       RCLCPP_INFO(node_->get_logger(), "  地图odom: %s", has_odom ? "有效" : "无效");
       
-      // 检查数据同步状态
-      bool odom_timeout = planner_manager_->grid_map_->getOdomDepthTimeout();
-      
-      // 检查传感器数据同步性
-      bool sensors_synced = true;
-      std::string sync_status = "正常";
-      
-      if (have_odom_)
+      // 这里只报告输入链路状态，不做时间戳同步判定。原实现的 if/else if
+      // 前两个分支覆盖了 have_odom_ 的 true/false，导致 odom 正常时也必然
+      // 打印“传感器数据不同步”，而真正的 odom/depth 超时分支永远不可达。
+      const bool odom_timeout = planner_manager_->grid_map_->getOdomDepthTimeout();
+      if (!have_odom_)
       {
-        sensors_synced = false;
-        sync_status = "odom已接收";
-      }
-      else if (!have_odom_)
-      {
-        sensors_synced = false;
-        sync_status = "odom缺失";
+        // checkTopicData() 只在初始化时调用一次。LIO 冷启动时尚未发布首帧
+        // odom 是正常的启动阶段，不等同于运行中数据失步；后续 FSM 会等待。
+        RCLCPP_INFO(node_->get_logger(), "  数据链路: 等待首帧 odom（启动阶段）");
       }
       else if (odom_timeout)
       {
-        sensors_synced = false;
-        sync_status = "数据同步超时";
+        RCLCPP_WARN(node_->get_logger(),
+                    "  数据链路: odom/depth 地图更新超时，请检查输入新鲜度");
       }
-      
-      RCLCPP_INFO(node_->get_logger(), "  数据同步: %s", sync_status.c_str());
-      
-      if (!sensors_synced)
+      else
       {
-        RCLCPP_WARN(node_->get_logger(), "  ⚠ 传感器数据不同步，可能影响规划性能");
+        RCLCPP_INFO(node_->get_logger(), "  数据链路: odom 已接收");
       }
     }
     else
@@ -927,6 +917,7 @@ namespace ego_planner
   void EGOReplanFSM::odometryCallback(const std::shared_ptr<const nav_msgs::msg::Odometry> &msg)
   {
     static rclcpp::Time last_odom_time;
+    static int odom_stamp_backward_count = 0;
     static int odom_count = 0;
     static double accumulated_frame_position_change = 0.0;
     static double accumulated_frame_velocity_change = 0.0;
@@ -936,16 +927,30 @@ namespace ego_planner
     bool data_valid = true;
     std::vector<std::string> error_messages;
     
-    // 检查时间戳连续性
-    rclcpp::Time current_time = msg->header.stamp;
-    if (last_odom_time.nanoseconds() > 0)
+    // 检查时间戳连续性。header.stamp 可能为 0（发布端未打戳），0 不应被
+    // 当成有效上一帧参与差值；时钟回退也单独计数，不能与正间隔空洞混报。
+    const rclcpp::Time current_time = msg->header.stamp;
+    if (last_odom_time.nanoseconds() > 0 && current_time.nanoseconds() > 0)
     {
-      double time_diff = (current_time - last_odom_time).seconds();
-      if (time_diff > 1.0) // 超过1000ms的间隔可能有问题
+      const double time_diff = (current_time - last_odom_time).seconds();
+      if (time_diff < 0.0)
       {
-        RCLCPP_WARN(node_->get_logger(), "odom数据间隔异常: %.3f秒", time_diff);
+        if (++odom_stamp_backward_count % 50 == 1)
+        {
+          RCLCPP_WARN(node_->get_logger(),
+                      "odom时间戳回退 %.3f秒（累计 %d 次），检查发布端时钟/复位",
+                      -time_diff, odom_stamp_backward_count);
+        }
+      }
+      else if (time_diff > 1.0)
+      {
+        // 超过1000ms的间隔可能由 LIO 冷启动、处理堆积或链路丢帧造成；
+        // 仅凭该差值不能判定 PX4/ROS 时钟失步。
+        RCLCPP_WARN(node_->get_logger(),
+                    "odom数据间隔异常: %.3f秒（消息时标正间隔）", time_diff);
       }
     }
+    // 零时标也覆盖旧值，避免恢复打戳后拿跨越无戳帧的间隔误报空洞。
     last_odom_time = current_time;
     
     // 检查位置数据
@@ -1319,8 +1324,12 @@ namespace ego_planner
     {
       std_msgs::msg::String msg;
       std::ostringstream oss;
+      // 必须输出整数毫秒：double 走 ostringstream 默认 6 位有效数字时，
+      // 13 位 epoch 毫秒会被写成 1.79687e+12，解析后固定为整秒附近的值
+      // （20261210-002/003 的 source_ts=1796870000000 即此问题）。
+      const int64_t source_ts_ms = node_->now().nanoseconds() / 1000000;
       oss << "{\"event\":\"" << event << "\",\"source\":\"planner\","
-          << "\"ts\":" << (node_->now().nanoseconds() / 1000000.0) << ",";
+          << "\"ts\":" << source_ts_ms << ",";
       if (!json_fields.empty())
         oss << json_fields;
       // 去掉可能留下的尾部逗号
