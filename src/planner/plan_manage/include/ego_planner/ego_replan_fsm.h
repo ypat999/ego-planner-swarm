@@ -103,6 +103,7 @@ namespace ego_planner
     // 仅按次数判定会让尾窗拖到 5~6s，加 3s 时间帽封顶）
     ReplanFailureGuard replan_failure_guard_{4, 3.0};
     std::string target_frame_; // 目标坐标系frame_id
+    int64_t current_goal_stamp_ns_{0};  // 最近目标 ROS 时标，用于隔离迟到事件
 
     Eigen::Vector3d odom_pos_, odom_vel_, odom_acc_; // odometry state
     Eigen::Quaterniond odom_orient_;

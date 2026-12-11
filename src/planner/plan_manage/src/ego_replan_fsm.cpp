@@ -36,6 +36,16 @@ namespace
   {
     return n > 0 ? (" (期间抑制 " + std::to_string(n) + " 条)") : std::string();
   }
+
+  std::string missionTargetJson(const Eigen::Vector3d &target,
+                                int64_t goal_stamp_ns)
+  {
+    std::ostringstream oss;
+    oss << "\"goal_stamp_ns\":" << goal_stamp_ns
+        << ",\"target\":\"" << target.x() << ',' << target.y() << ','
+        << target.z() << '"';
+    return oss.str();
+  }
 }
 
 namespace ego_planner
@@ -558,7 +568,8 @@ namespace ego_planner
           next_wp(0), next_wp(1), next_wp(2));
       // 失效降级互通：目标在障碍内 → 上报 GOAL_UNREACHABLE（reason=OBSTACLE）
       publishMissionEvent("GOAL_UNREACHABLE",
-          "\"reason\":\"OBSTACLE\",\"goal_seq\":\"NA\",\"flight_epoch\":\"NA\"");
+          "\"reason\":\"OBSTACLE\",\"goal_seq\":\"NA\",\"flight_epoch\":\"NA\","
+          + missionTargetJson(next_wp, current_goal_stamp_ns_));
       return;
     }
 
@@ -775,6 +786,11 @@ namespace ego_planner
                 transformed_msg.pose.position.x, transformed_msg.pose.position.y, transformed_msg.pose.position.z);
 
     Eigen::Vector3d new_goal(transformed_msg.pose.position.x, transformed_msg.pose.position.y, transformed_msg.pose.position.z);
+    // 同一目标的周期重发会刷新 stamp，但事件过滤只要求“明显不同的目标”
+    // 不串扰；坐标字段仍作为第二道校验。真正跨航点时坐标通常也会变化。
+    current_goal_stamp_ns_ =
+        static_cast<int64_t>(msg->header.stamp.sec) * 1000000000LL
+        + msg->header.stamp.nanosec;
 
     // 检查新目标点与当前目标点的差异
     static rclcpp::Time last_exact_same_goal_time = rclcpp::Time(0, 0, RCL_ROS_TIME);
@@ -1471,7 +1487,8 @@ namespace ego_planner
                       "GEN_NEW_TRAJ 连续规划失败，判定目标(%.2f,%.2f,%.2f)不可达，急停悬停并回到等待目标",
                       end_pt_(0), end_pt_(1), end_pt_(2));
           publishMissionEvent("GOAL_UNREACHABLE",
-              "\"reason\":\"PLAN_FAILED\",\"goal_seq\":\"NA\",\"flight_epoch\":\"NA\"");
+              "\"reason\":\"PLAN_FAILED\",\"goal_seq\":\"NA\",\"flight_epoch\":\"NA\","
+              + missionTargetJson(end_pt_, current_goal_stamp_ns_));
           callEmergencyStop(odom_pos_);
           have_target_ = false;
           have_new_target_ = false;
@@ -1506,7 +1523,8 @@ namespace ego_planner
           RCLCPP_WARN(node_->get_logger(),
                       "REPLAN_TRAJ 连续重规划失败，放弃当前轨迹，急停悬停并回到等待目标");
           publishMissionEvent("GOAL_UNREACHABLE",
-              "\"reason\":\"REPLAN_FAILED\",\"goal_seq\":\"NA\",\"flight_epoch\":\"NA\"");
+              "\"reason\":\"REPLAN_FAILED\",\"goal_seq\":\"NA\",\"flight_epoch\":\"NA\","
+              + missionTargetJson(end_pt_, current_goal_stamp_ns_));
           callEmergencyStop(odom_pos_);
           have_target_ = false;
           have_new_target_ = false;
@@ -1925,7 +1943,8 @@ namespace ego_planner
       {
         last_goal_obstacle_pub_ = true;
         publishMissionEvent("GOAL_UNREACHABLE",
-            "\"reason\":\"OBSTACLE\",\"goal_seq\":\"NA\",\"flight_epoch\":\"NA\"");
+            "\"reason\":\"OBSTACLE\",\"goal_seq\":\"NA\",\"flight_epoch\":\"NA\","
+            + missionTargetJson(end_pt_, current_goal_stamp_ns_));
       }
       changeFSMExecState(EMERGENCY_STOP, "END_IN_OBS");
       return;
