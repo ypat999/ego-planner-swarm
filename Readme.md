@@ -26,7 +26,7 @@ sudo apt install ros-humble-rmw-cyclonedds-cpp
 
 #### 修改默认的DDS
 ```
-echo "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp" >> ~/.bashrc
+echo "export RMW_IMPLEMENTATION=rmw_fastrtps_cpp" >> ~/.bashrc
 source ~/.bashrc
 ```
 
@@ -173,7 +173,7 @@ sudo apt install ros-humble-rmw-cyclonedds-cpp
 
 #### Change default DDS
 ```
-echo "export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp" >> ~/.bashrc
+echo "export RMW_IMPLEMENTATION=rmw_fastrtps_cpp" >> ~/.bashrc
 source ~/.bashrc
 ```
 
