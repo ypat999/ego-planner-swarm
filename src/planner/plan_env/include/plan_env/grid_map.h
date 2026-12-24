@@ -14,6 +14,7 @@
 #include <nav_msgs/msg/odometry.hpp>
 #include <queue>
 #include <rclcpp/rclcpp.hpp>
+#include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <thread>
 #include <tuple>
 #include <visualization_msgs/msg/marker.hpp>
@@ -449,6 +450,18 @@ private:
   void cloudWorkerLoop();
   void processCloudFrame(const CloudFrame &frame);
   void syncFineView();
+
+  /* 避障膨胀半径热更新：参数服务回调只登记待应用值，真正重建 fine 膨胀层在 cloud worker
+     的帧首执行（此处已持有 live_write_mtx_，且窗口刚滚到当前相机位置） */
+  rcl_interfaces::msg::SetParametersResult onParameterSet(
+      const std::vector<rclcpp::Parameter> &params);
+  void applyPendingInflation();
+  void rebuildInflationFine(double new_xy, double new_z);
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
+  std::mutex inflate_pending_mtx_;
+  bool inflate_pending_{false};
+  double pending_inflation_xy_{0.0};
+  double pending_inflation_z_{0.0};
   inline void setFineLive(size_t adr, char val);
   inline void setFineLiveG(const Eigen::Vector3i &g, char val);
   /* 只升不降的两个语义：膨胀只改写自由格，命中格取 max */

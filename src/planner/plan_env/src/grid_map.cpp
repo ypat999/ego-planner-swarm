@@ -249,8 +249,9 @@ void GridMap::initMap(rclcpp::Node::SharedPtr node)
     mp_.fine_resolution_inv_ = mp_.resolution_inv_;
 
     // 窗口半宽 = local_update_range + 最大膨胀 + 2 个 coarse 格：
-    // 一个 coarse 格吸收「窗口起点吸附到 coarse 对齐」造成的偏移，另一个留给膨胀盒量化余量
-    double infl_max = max(mp_.obstacles_inflation_, mp_.obstacles_inflation_z_);
+    // 一个 coarse 格吸收「窗口起点吸附到 coarse 对齐」造成的偏移，另一个留给膨胀盒量化余量。
+    // 最大膨胀至少按 2.0m 预留：运行中可热更新膨胀半径（最大 2.0m），窗口尺寸启动后固定
+    double infl_max = max(max(mp_.obstacles_inflation_, mp_.obstacles_inflation_z_), 2.0);
     const int cr = mp_.coarse_ratio_;
     for (int i = 0; i < 3; ++i)
     {
@@ -392,6 +393,10 @@ void GridMap::initMap(rclcpp::Node::SharedPtr node)
   // eng_ = default_random_engine(rd());
 
   is_map_updating_ = false;
+
+  /* 避障膨胀半径热更新：监听 grid_map/obstacles_inflation(_z) 参数变更 */
+  param_cb_handle_ = node_->add_on_set_parameters_callback(
+      std::bind(&GridMap::onParameterSet, this, std::placeholders::_1));
 
   /* 双缓冲与 fine_view_ 都已就绪后才能放 worker 进来；depth 模式不分流，
      cloudCallback 会因 cloud_worker_run_==false 直接内联处理 */
@@ -1564,6 +1569,8 @@ void GridMap::processCloudFrame(const CloudFrame &frame)
   if (mp_.multilevel_)
   {
     rollFineToCamera(md_.camera_pos_);
+    // 本帧若有避障半径热更新请求，在滚窗之后、清除/标记之前整窗重建膨胀层
+    applyPendingInflation();
 
     // 飞出 coarse（全局地图）范围后的行为：fine 窗口继续滚动建图，但界外没有任何持久记忆，
     // 规划视野超出 fine 窗口的部分按「未观测=自由」处理。首次越界提示一次，回到范围内复位
@@ -1939,6 +1946,138 @@ void GridMap::processCloudFrame(const CloudFrame &frame)
     syncFineView();
 
   is_map_updating_ = false;
+}
+
+/* ==================== 避障膨胀半径热更新 ==================== */
+rcl_interfaces::msg::SetParametersResult GridMap::onParameterSet(
+    const std::vector<rclcpp::Parameter> &params)
+{
+  rcl_interfaces::msg::SetParametersResult res;
+  res.successful = true;
+  double xy = mp_.obstacles_inflation_;
+  double z = mp_.obstacles_inflation_z_;
+  bool changed = false;
+  for (const auto &p : params)
+  {
+    const std::string &name = p.get_name();
+    if (name != "grid_map/obstacles_inflation" &&
+        name != "grid_map/obstacles_inflation_z")
+      continue;
+    if (p.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE)
+    {
+      res.successful = false;
+      res.reason = name + " 必须为 double";
+      return res;
+    }
+    double v = p.as_double();
+    if (!std::isfinite(v) || v < -1e-6 || v > 2.0 + 1e-6)
+    {
+      res.successful = false;
+      res.reason = name + " 需在 0~2.0m 范围内";
+      return res;
+    }
+    v = std::max(0.0, std::min(2.0, v));
+    if (name == "grid_map/obstacles_inflation")
+      xy = v;
+    else
+      z = v;
+    changed = true;
+  }
+  if (!changed)
+    return res;
+  if (!mp_.multilevel_)
+  {
+    // 非多层级（depth 模式）：直接更新参数，后续局部重建自然采用新步数
+    mp_.obstacles_inflation_ = xy;
+    mp_.obstacles_inflation_z_ = z;
+    return res;
+  }
+  {
+    std::lock_guard<std::mutex> lk(inflate_pending_mtx_);
+    pending_inflation_xy_ = xy;
+    pending_inflation_z_ = z;
+    inflate_pending_ = true;
+  }
+  return res;
+}
+
+void GridMap::applyPendingInflation()
+{
+  bool pending = false;
+  double xy = 0.0, z = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(inflate_pending_mtx_);
+    if (inflate_pending_)
+    {
+      xy = pending_inflation_xy_;
+      z = pending_inflation_z_;
+      inflate_pending_ = false;
+      pending = true;
+    }
+  }
+  if (pending)
+    rebuildInflationFine(xy, z);
+}
+
+void GridMap::rebuildInflationFine(double new_xy, double new_z)
+{
+  // 1) 收集窗口内所有原始命中格（全局 fine 索引），排除虚拟天花板带：
+  //    天花板不是点云障碍，帧末会按新 z 膨胀厚度整带重铺
+  const Eigen::Vector3i wmin = md_.fine_min_gidx_;
+  const Eigen::Vector3i wmax = wmin + md_.fine_n_;
+  const int n0 = md_.fine_n_(0), n1 = md_.fine_n_(1), n2 = md_.fine_n_(2);
+  int ceil_top_id = -1, ceil_bottom_id = 0;
+  if (mp_.virtual_ceil_height_ > -0.5)
+  {
+    ceil_top_id = min(mp_.map_voxel_num_(2) - 1,
+                      (int)floor((mp_.virtual_ceil_height_ - mp_.map_origin_(2)) * mp_.resolution_inv_) - 1);
+    ceil_bottom_id = max(0, ceil_top_id - max(1, (int)ceil(new_z / mp_.resolution_)) + 1);
+  }
+  std::vector<Eigen::Vector3i> raw;
+  int sx = fine_slot(wmin(0), n0);
+  for (int gx = wmin(0); gx < wmax(0); ++gx)
+  {
+    const size_t bx = (size_t)sx * (size_t)n1;
+    int sy = fine_slot(wmin(1), n1);
+    for (int gy = wmin(1); gy < wmax(1); ++gy)
+    {
+      const size_t base = (bx + (size_t)sy) * (size_t)n2;
+      int sz = fine_slot(wmin(2), n2);
+      for (int gz = wmin(2); gz < wmax(2); ++gz)
+      {
+        if (!(gz >= ceil_bottom_id && gz <= ceil_top_id) &&
+            md_.occupancy_buffer_fine_[base + (size_t)sz] == OCC_RAW)
+          raw.emplace_back(gx, gy, gz);
+        if (++sz == n2)
+          sz = 0;
+      }
+      if (++sy == n1)
+        sy = 0;
+    }
+    if (++sx == n0)
+      sx = 0;
+  }
+
+  // 2) 按新半径重算步数并清空 fine（膨胀格全部作废，原始命中格随后重打）
+  mp_.obstacles_inflation_ = new_xy;
+  mp_.obstacles_inflation_z_ = new_z;
+  md_.fine_inf_step_ = max(0, (int)ceil(new_xy / mp_.fine_resolution_));
+  md_.fine_inf_step_z_ = max(0, (int)ceil(new_z / mp_.fine_resolution_));
+  std::fill(md_.occupancy_buffer_fine_.begin(), md_.occupancy_buffer_fine_.end(), (char)OCC_FREE);
+  // 整窗内容全变：diff 不可用，帧末 syncFineView 走一次整窗拷贝
+  fine_full_dirty_ = true;
+  fine_diff_.clear();
+
+  // 3) 用原始命中格重新膨胀（0m 时步数为 0，仅保留命中格自身为 OCC_RAW）
+  for (const auto &g : raw)
+    markInflatedPointFine(g);
+
+  // 4) 帧末按新 z 膨胀厚度重铺虚拟天花板（整窗）
+  md_.fine_window_dirty_ = true;
+
+  RCLCPP_INFO(node_->get_logger(),
+              "[grid_map] 避障膨胀热更新: xy=%.2fm(%d格) z=%.2fm(%d格)，重建原始障碍 %zu 个",
+              new_xy, md_.fine_inf_step_, new_z, md_.fine_inf_step_z_, raw.size());
 }
 
 /* ==================== cloud worker 线程与 fine 视图发布 ==================== */
